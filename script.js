@@ -7,7 +7,7 @@
    and 100% accurate hit-testing + real physical keyboard typing!
 ========================================================================= */
 
-const CONTACT_EMAIL = "your.email@example.com";
+const CONTACT_EMAIL = "singhsamarth50419@gmail.com";
 
 // EDIT: Customize any of the 24 keycaps below. Order = Row 1 -> Row 4.
 // First 8 keys match your exact order: C++, C, Python, Java, JS, VS Code, Git, GitHub
@@ -477,11 +477,21 @@ function initKeyboardEngine() {
     keyStates.forEach((ks) => { ks.pop = 1; ks.popTarget = 1; });
   }
 
-  /* Pointer tracking (hit-test sculpted keycaps cleanly!) */
+  /* Pointer tracking (hit-test sculpted keycaps without ever blocking real links/buttons!) */
+  let isCanvasInteractive = false;
+  const isOverUI = (target) =>
+    Boolean(target && target.closest && target.closest("a, button, input, textarea, label, form, .navbar, .glass-panel, .project-card"));
+
   window.addEventListener("pointermove", (e) => {
     mouseNX = (e.clientX / vw - 0.5) * 2;
     mouseNY = (e.clientY / vh - 0.5) * 2;
-    if (!canvas.classList.contains("interactive")) { hoveredIdx = -1; return; }
+    if (!isCanvasInteractive || isOverUI(e.target)) {
+      if (hoveredIdx !== -1) {
+        hoveredIdx = -1;
+        document.body.style.cursor = "";
+      }
+      return;
+    }
 
     let found = -1;
     // Check front-to-back in reverse draw order
@@ -494,12 +504,12 @@ function initKeyboardEngine() {
     }
     if (found !== hoveredIdx) {
       hoveredIdx = found;
-      canvas.style.cursor = found >= 0 ? "pointer" : "default";
+      document.body.style.cursor = found >= 0 ? "pointer" : "";
     }
   }, { passive: true });
 
-  canvas.addEventListener("pointerdown", (e) => {
-    if (!canvas.classList.contains("interactive")) return;
+  window.addEventListener("pointerdown", (e) => {
+    if (!isCanvasInteractive || isOverUI(e.target)) return;
     for (let i = keyStates.length - 1; i >= 0; i--) {
       const ks = keyStates[i];
       if (ks.pop > 0.35 && ks.hitPoly.length > 2 && pointInPoly(e.clientX, e.clientY, ks.hitPoly)) {
@@ -679,7 +689,11 @@ function initKeyboardEngine() {
     cam.ry = lerp(cam.ry, tgt.ry + (prefersReduced ? 0 : mouseNX * 4.5), cf);
     cam.rz = lerp(cam.rz, tgt.rz, cf);
     cam.opacity = lerp(cam.opacity, tgt.opacity, cf);
-    canvas.classList.toggle("interactive", tgt.interactive);
+    isCanvasInteractive = tgt.interactive;
+    if (!isCanvasInteractive && hoveredIdx !== -1) {
+      hoveredIdx = -1;
+      document.body.style.cursor = "";
+    }
 
     // Clear canvas
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);

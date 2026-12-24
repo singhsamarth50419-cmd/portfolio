@@ -70,7 +70,7 @@ button, input, textarea { font: inherit; color: inherit; }
   background: radial-gradient(ellipse 100% 100% at 50% 50%, transparent 55%, rgba(2, 3, 7, 0.55) 100%);
 }
 
-/* Full-screen real-time 3D Keyboard Canvas */
+/* Full-screen real-time 3D Keyboard Canvas (always click-through so links never get blocked) */
 .keyboard-canvas {
   position: fixed;
   inset: 0;
@@ -79,12 +79,6 @@ button, input, textarea { font: inherit; color: inherit; }
   z-index: 1;
   pointer-events: none;
   display: block;
-}
-
-/* Elevated while inside Tech Stack so direct pointer hits work seamlessly */
-.keyboard-canvas.interactive {
-  z-index: 5;
-  pointer-events: auto;
 }
 
 /* Layout */
@@ -316,7 +310,7 @@ main, .footer { position: relative; z-index: 2; }
 .footer { border-top: 1px solid rgba(255, 255, 255, 0.08); background: rgba(4, 6, 11, 0.88); padding: 1.75rem 0; }
 .footer__inner { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem; }
 .footer__copy { font-size: 0.86rem; color: var(--text-muted); }
-.footer__links { display: flex; align-items: center; gap: 1.1rem; font-size: 0.88rem; color: var(--text-secondary); }
+.footer__links { display: flex; flex-wrap: wrap; align-items: center; gap: 1.1rem; font-size: 0.88rem; color: var(--text-secondary); }
 .footer__links a:hover { color: #fff; }
 .back-to-top { padding: 0.35rem 0.85rem; border-radius: 999px; border: 1px solid var(--border); color: #fff; }
 
