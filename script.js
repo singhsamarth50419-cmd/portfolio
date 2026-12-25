@@ -313,8 +313,10 @@ document.addEventListener("DOMContentLoaded", () => {
   initNavbar();
   initActiveSectionTracking();
   initRevealAnimations();
+  initScrollTextReveal();
   initCopyEmail();
   initContactForm();
+  initBreakoutGame();
 });
 
 function initYear() {
@@ -562,11 +564,14 @@ function triggerKeyPress(idx, fromGesture = true) {
 }
 
 /* Physical keyboard typing presses the exact matching 3D keycap! */
+let breakoutPlaying = false;
+
 function initPhysicalKeyboardSupport() {
   const aliases = { B: "H", U: "F", I: "O", Y: "P", "+": "X", "=": "X" };
   window.addEventListener("keydown", (e) => {
     const tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : "";
     if (tag === "input" || tag === "textarea" || tag === "select" || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (breakoutPlaying && ["a", "d", "ArrowLeft", "ArrowRight", " "].includes(e.key)) return;
     const ch = e.key.toUpperCase();
     let idx = hotkeyToIdx.has(ch) ? hotkeyToIdx.get(ch) : hotkeyToIdx.get(aliases[ch]);
     if (idx === undefined && /^[0-9]$/.test(ch)) idx = Number(ch) % keyStates.length;
@@ -1639,4 +1644,538 @@ function initContactForm() {
     statusBox.appendChild(link);
     statusBox.hidden = false;
   });
+}
+
+/* =========================================================================
+   5.5 HELLO WORLD PIXEL BRICK-BREAKER GAME
+   Pure black minimalist Breakout with exact 5x7 HELLO / WORLD pixel bricks,
+   ghosted smashed bricks, smooth paddle physics, touch/mouse/keyboard,
+   3 ball lives, subtle shatter chips, and zero CPU cost when off-screen!
+========================================================================= */
+function initBreakoutGame() {
+  const canvas = document.getElementById("breakout-canvas");
+  const livesEl = document.getElementById("game-lives");
+  const hintEl = document.getElementById("game-hint");
+  const endActionsEl = document.getElementById("game-end-actions");
+  const statusEl = document.getElementById("game-status");
+  const againBtn = document.getElementById("game-again-btn");
+  if (!canvas || !livesEl || !againBtn) return;
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const W = 960;
+  const H = 520;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  // Exact 5x7 pixel font matching HELLO / WORLD reference
+  const GLYPHS = {
+    H: ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+    E: ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+    L: ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+    O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+    W: ["10001", "10001", "10001", "10001", "10101", "11011", "10001"],
+    R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+    D: ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
+  };
+
+  const WORDS = ["HELLO", "WORLD"];
+  const BRICK_SIZE = 13;
+  const BRICK_GAP = 3.2;
+  const STEP = BRICK_SIZE + BRICK_GAP;
+  const LETTER_GAP = 22;
+  const WORD_GAP = 48;
+  const PADDLE_W = 164;
+  const PADDLE_H = 12;
+  const PADDLE_Y = H - 30;
+  const BALL_R = 8;
+  const MAX_LIVES = 3;
+
+  const lifeDots = Array.from(livesEl.querySelectorAll(".game-life"));
+
+  let bricks = [];
+  let totalBricks = 0;
+  let brokenCount = 0;
+  let lives = MAX_LIVES;
+  let state = "ready"; // "ready" | "playing" | "lost" | "won"
+  let paddleX = (W - PADDLE_W) / 2;
+  let ballX = W / 2;
+  let ballY = PADDLE_Y - BALL_R - 4;
+  let ballVX = 0;
+  let ballVY = 0;
+  let particles = [];
+  let trail = [];
+  let inView = false;
+  let rafId = 0;
+  let lastTime = 0;
+  const keysHeld = { left: false, right: false };
+
+  const buildBricks = () => {
+    bricks = [];
+    const wordH = 7 * STEP - BRICK_GAP;
+    const totalH = WORDS.length * wordH + (WORDS.length - 1) * WORD_GAP;
+    const startY = 48;
+    const letterW = 5 * STEP - BRICK_GAP;
+
+    WORDS.forEach((word, wi) => {
+      const totalW = word.length * letterW + (word.length - 1) * LETTER_GAP;
+      const startX = (W - totalW) / 2;
+      const wy = startY + wi * (wordH + WORD_GAP) + Math.max(0, (310 - totalH) * 0.25);
+      for (let li = 0; li < word.length; li++) {
+        const glyph = GLYPHS[word[li]];
+        const lx = startX + li * (letterW + LETTER_GAP);
+        for (let r = 0; r < glyph.length; r++) {
+          for (let c = 0; c < glyph[r].length; c++) {
+            if (glyph[r][c] === "1") {
+              bricks.push({
+                x: lx + c * STEP,
+                y: wy + r * STEP,
+                w: BRICK_SIZE,
+                h: BRICK_SIZE,
+                alive: true,
+              });
+            }
+          }
+        }
+      }
+    });
+    totalBricks = bricks.length;
+    brokenCount = 0;
+  };
+
+  const playGameTick = (freq, dur, vol) => {
+    if (!soundEnabled) return;
+    try {
+      const c = ensureKeyAudio();
+      if (!c || c.state !== "running") return;
+      const now = c.currentTime;
+      const osc = c.createOscillator();
+      const g = c.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(freq, now);
+      osc.frequency.exponentialRampToValueAtTime(freq * 0.65, now + dur);
+      g.gain.setValueAtTime(vol, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+      osc.connect(g);
+      g.connect(c.destination);
+      osc.start(now);
+      osc.stop(now + dur + 0.006);
+    } catch {
+      // Ignore audio errors
+    }
+  };
+
+  const syncHud = () => {
+    lifeDots.forEach((dot, i) => dot.classList.toggle("is-lost", i >= lives));
+    livesEl.setAttribute("aria-label", `Remaining balls: ${lives}`);
+    if (hintEl) hintEl.classList.toggle("is-hidden", state !== "ready");
+    if (endActionsEl) endActionsEl.hidden = state !== "lost" && state !== "won";
+    if (statusEl) {
+      if (state === "lost") statusEl.textContent = "OUT OF BALLS";
+      else if (state === "won") statusEl.textContent = "YOU BROKE IT. IT STILL SHIPS.";
+    }
+    breakoutPlaying = inView && state === "playing";
+  };
+
+  const resetBallOnPaddle = () => {
+    ballX = paddleX + PADDLE_W / 2;
+    ballY = PADDLE_Y - BALL_R - 4;
+    ballVX = 0;
+    ballVY = 0;
+    trail = [];
+  };
+
+  const resetGame = () => {
+    buildBricks();
+    lives = MAX_LIVES;
+    particles = [];
+    paddleX = (W - PADDLE_W) / 2;
+    state = "ready";
+    resetBallOnPaddle();
+    syncHud();
+    draw();
+  };
+
+  const ensureLoop = () => {
+    inView = true;
+    if (!rafId) {
+      lastTime = performance.now();
+      rafId = requestAnimationFrame(loop);
+    }
+  };
+
+  const launchBall = () => {
+    if (state !== "ready") return;
+    ensureKeyAudio();
+    const speed = 390;
+    const angle = (Math.random() * 0.55 - 0.275); // crisp slight angle left or right
+    ballVX = Math.sin(angle) * speed;
+    ballVY = -Math.cos(angle) * speed;
+    state = "playing";
+    ensureLoop();
+    syncHud();
+    playGameTick(360, 0.05, 0.055);
+  };
+
+  const spawnChips = (bx, by) => {
+    if (particles.length > 90) return;
+    for (let i = 0; i < 6; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = 65 + Math.random() * 145;
+      particles.push({
+        x: bx,
+        y: by,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd,
+        life: 0,
+        size: 2.5 + Math.random() * 2.5,
+      });
+    }
+  };
+
+  const movePaddleToClientX = (clientX) => {
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width) return;
+    const lx = ((clientX - rect.left) / rect.width) * W;
+    paddleX = clamp(lx - PADDLE_W / 2, 12, W - PADDLE_W - 12);
+    if (state === "ready") resetBallOnPaddle();
+  };
+
+  canvas.addEventListener("pointermove", (e) => {
+    if (e.pointerType === "mouse" || e.buttons > 0) movePaddleToClientX(e.clientX);
+  }, { passive: true });
+
+  canvas.addEventListener("pointerdown", (e) => {
+    movePaddleToClientX(e.clientX);
+    if (state === "ready") launchBall();
+    else if (state === "lost" || state === "won") resetGame();
+  });
+
+  againBtn.addEventListener("click", () => {
+    resetGame();
+    launchBall();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    const tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (!inView) return;
+    if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") {
+      keysHeld.left = true;
+      if (e.key === "ArrowLeft") e.preventDefault();
+    } else if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") {
+      keysHeld.right = true;
+      if (e.key === "ArrowRight") e.preventDefault();
+    } else if (e.key === " " && (state === "ready" || state === "lost" || state === "won")) {
+      e.preventDefault();
+      if (state === "ready") launchBall();
+      else { resetGame(); launchBall(); }
+    }
+  });
+
+  window.addEventListener("keyup", (e) => {
+    if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keysHeld.left = false;
+    if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keysHeld.right = false;
+  });
+
+  const stepPhysics = (dt) => {
+    // Keyboard steering
+    const dir = (keysHeld.right ? 1 : 0) - (keysHeld.left ? 1 : 0);
+    if (dir !== 0) {
+      paddleX = clamp(paddleX + dir * 560 * dt, 12, W - PADDLE_W - 12);
+      if (state === "ready") resetBallOnPaddle();
+    }
+
+    // Shatter particles
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life += dt / 0.38;
+      if (p.life >= 1) { particles.splice(i, 1); continue; }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 260 * dt;
+    }
+
+    if (state !== "playing") return;
+
+    // Gentle speed ramp as player clears more of HELLO WORLD
+    const progress = totalBricks ? brokenCount / totalBricks : 0;
+    const targetSpeed = 390 + progress * 155;
+    const curSpeed = Math.hypot(ballVX, ballVY) || targetSpeed;
+    if (Math.abs(curSpeed - targetSpeed) > 1) {
+      const scale = targetSpeed / curSpeed;
+      ballVX *= scale;
+      ballVY *= scale;
+    }
+
+    // Sub-stepped ball movement prevents tunneling through thin pixel bricks
+    const subSteps = 3;
+    const subDt = dt / subSteps;
+
+    for (let s = 0; s < subSteps; s++) {
+      ballX += ballVX * subDt;
+      ballY += ballVY * subDt;
+
+      // Wall bounces
+      if (ballX - BALL_R < 0) { ballX = BALL_R; ballVX = Math.abs(ballVX); playGameTick(220, 0.03, 0.03); }
+      else if (ballX + BALL_R > W) { ballX = W - BALL_R; ballVX = -Math.abs(ballVX); playGameTick(220, 0.03, 0.03); }
+      if (ballY - BALL_R < 0) { ballY = BALL_R; ballVY = Math.abs(ballVY); playGameTick(220, 0.03, 0.03); }
+
+      // Paddle bounce with angle control
+      if (
+        ballVY > 0 &&
+        ballY + BALL_R >= PADDLE_Y &&
+        ballY - BALL_R <= PADDLE_Y + PADDLE_H &&
+        ballX + BALL_R >= paddleX &&
+        ballX - BALL_R <= paddleX + PADDLE_W
+      ) {
+        ballY = PADDLE_Y - BALL_R;
+        const hit = clamp((ballX - (paddleX + PADDLE_W / 2)) / (PADDLE_W / 2), -1, 1);
+        const angle = hit * 1.05; // up to ~60°
+        const spd = Math.hypot(ballVX, ballVY) || targetSpeed;
+        ballVX = Math.sin(angle) * spd;
+        ballVY = -Math.abs(Math.cos(angle) * spd);
+        playGameTick(310, 0.045, 0.05);
+      }
+
+      // Brick collisions (circle vs AABB)
+      for (let i = 0; i < bricks.length; i++) {
+        const b = bricks[i];
+        if (!b.alive) continue;
+        const nearestX = clamp(ballX, b.x, b.x + b.w);
+        const nearestY = clamp(ballY, b.y, b.y + b.h);
+        const dx = ballX - nearestX;
+        const dy = ballY - nearestY;
+        if (dx * dx + dy * dy <= BALL_R * BALL_R) {
+          b.alive = false;
+          brokenCount++;
+          spawnChips(b.x + b.w / 2, b.y + b.h / 2);
+
+          const overlapX = Math.min(Math.abs(ballX - b.x), Math.abs(ballX - (b.x + b.w)));
+          const overlapY = Math.min(Math.abs(ballY - b.y), Math.abs(ballY - (b.y + b.h)));
+          if (overlapX < overlapY) ballVX = -ballVX;
+          else ballVY = -ballVY;
+
+          playGameTick(460 + (brokenCount % 12) * 28, 0.04, 0.045);
+
+          if (brokenCount >= totalBricks) {
+            state = "won";
+            ballVX = 0;
+            ballVY = 0;
+            syncHud();
+          }
+          break;
+        }
+      }
+
+      if (state !== "playing") break;
+
+      // Missed paddle (bottom out)
+      if (ballY - BALL_R > H) {
+        lives--;
+        playGameTick(140, 0.14, 0.06);
+        if (lives <= 0) {
+          lives = 0;
+          state = "lost";
+          ballVX = 0;
+          ballVY = 0;
+        } else {
+          state = "ready";
+          resetBallOnPaddle();
+        }
+        syncHud();
+        break;
+      }
+    }
+
+    if (state === "playing") {
+      trail.push({ x: ballX, y: ballY });
+      if (trail.length > 7) trail.shift();
+    }
+  };
+
+  const draw = () => {
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(0, 0, W, H);
+
+    // Ghosted dark bricks where letters were broken (matches reference screenshot!)
+    ctx.fillStyle = "#161618";
+    for (let i = 0; i < bricks.length; i++) {
+      const b = bricks[i];
+      if (!b.alive) ctx.fillRect(b.x, b.y, b.w, b.h);
+    }
+
+    // Crisp cream-white intact bricks spelling HELLO / WORLD
+    ctx.fillStyle = "#eae7dc";
+    for (let i = 0; i < bricks.length; i++) {
+      const b = bricks[i];
+      if (b.alive) ctx.fillRect(b.x, b.y, b.w, b.h);
+    }
+
+    // Subtle shatter chips
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      ctx.globalAlpha = 1 - p.life;
+      ctx.fillStyle = "#eae7dc";
+      ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+    }
+    ctx.globalAlpha = 1;
+
+    // Subtle fading ball trail
+    if (state === "playing") {
+      for (let i = 0; i < trail.length; i++) {
+        const pt = trail[i];
+        const frac = (i + 1) / (trail.length + 1);
+        ctx.globalAlpha = frac * 0.2;
+        ctx.fillStyle = "#ece9de";
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, BALL_R * (0.45 + frac * 0.45), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // Ball (hidden once out of balls, matching reference!)
+    if (state !== "lost") {
+      ctx.fillStyle = "#ece9de";
+      ctx.beginPath();
+      ctx.arc(ballX, ballY, BALL_R, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Minimal rounded pill paddle (hidden once out of balls, matching reference!)
+    if (state !== "lost") {
+      ctx.fillStyle = "#e2dfd5";
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(paddleX, PADDLE_Y, PADDLE_W, PADDLE_H, PADDLE_H / 2);
+      else ctx.rect(paddleX, PADDLE_Y, PADDLE_W, PADDLE_H);
+      ctx.fill();
+    }
+  };
+
+  const loop = (now) => {
+    if (!inView) { rafId = 0; return; }
+    const dt = lastTime ? Math.min(0.04, (now - lastTime) / 1000) : 0.016;
+    lastTime = now;
+    stepPhysics(dt);
+    draw();
+    rafId = requestAnimationFrame(loop);
+  };
+
+  const observer = new IntersectionObserver((entries) => {
+    inView = entries.some((e) => e.isIntersecting);
+    breakoutPlaying = inView && state === "playing";
+    if (inView && !rafId) {
+      lastTime = performance.now();
+      rafId = requestAnimationFrame(loop);
+    } else if (!inView) {
+      keysHeld.left = false;
+      keysHeld.right = false;
+    }
+  }, { threshold: 0.1 });
+  observer.observe(canvas);
+
+  resetGame();
+}
+
+/* =========================================================================
+   SCROLL-LINKED WORD-BY-WORD TEXT REVEAL (APPLIED ACROSS SITE TEXT)
+   Smoothly lights up words from dim (0.16) -> full brightness (1.0) on scroll!
+   (Hero stays crisp on load; bottom-of-page guarantee ensures nothing gets stuck dim.)
+========================================================================= */
+function initScrollTextReveal() {
+  const prefersReduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (prefersReduced) return;
+
+  const selector = [
+    ".section-heading__title",
+    ".section-heading__hint",
+    ".exp-card__role",
+    ".exp-card__company",
+    ".exp-card__bullets li",
+    ".project-card__title",
+    ".project-card__desc",
+    ".game-tagline",
+    ".contact-card__title",
+    ".contact-card__subtitle",
+    ".contact-card__text",
+    ".scroll-reveal-text",
+  ].join(", ");
+
+  const blocks = Array.from(document.querySelectorAll(selector))
+    .filter((el) => !el.closest("#home"));
+  if (!blocks.length) return;
+
+  const entries = blocks.map((el) => {
+    const words = [];
+    const wrapNode = (node) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const text = node.textContent;
+        if (!text || !text.trim()) return;
+        const frag = document.createDocumentFragment();
+        const parts = text.split(/(\s+)/);
+        for (const part of parts) {
+          if (!part) continue;
+          if (/^\s+$/.test(part)) {
+            frag.appendChild(document.createTextNode(part));
+          } else {
+            const span = document.createElement("span");
+            span.className = "sr-word";
+            span.textContent = part;
+            span.style.opacity = "0.16";
+            words.push({ el: span, op: 0.16 });
+            frag.appendChild(span);
+          }
+        }
+        node.parentNode.replaceChild(frag, node);
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        Array.from(node.childNodes).forEach(wrapNode);
+      }
+    };
+    Array.from(el.childNodes).forEach(wrapNode);
+    return { el, words };
+  });
+
+  let ticking = false;
+  const FEATHER = 3.5;
+
+  const update = () => {
+    ticking = false;
+    const vh = window.innerHeight || 1;
+    const atBottom = window.scrollY + vh >= document.documentElement.scrollHeight - 40;
+    for (const item of entries) {
+      const rect = item.el.getBoundingClientRect();
+      const total = item.words.length;
+      if (!total) continue;
+      // Finish cleanly by ~56% down the viewport (or 100% once at bottom of page!)
+      const startY = vh * 0.92;
+      const span = Math.max(rect.height + vh * 0.24, vh * 0.22);
+      const progress = atBottom && rect.top < vh
+        ? 1
+        : clamp((startY - rect.top) / span, 0, 1);
+      const edge = progress * (total + FEATHER);
+      for (let i = 0; i < total; i++) {
+        const w = item.words[i];
+        const op = clamp((edge - i) / FEATHER, 0.16, 1);
+        if (Math.abs(op - w.op) > 0.015) {
+          w.op = op;
+          w.el.style.opacity = op.toFixed(2);
+        }
+      }
+    }
+  };
+
+  const onScroll = () => {
+    if (!ticking) {
+      ticking = true;
+      requestAnimationFrame(update);
+    }
+  };
+
+  window.addEventListener("scroll", onScroll, { passive: true });
+  window.addEventListener("resize", onScroll, { passive: true });
+  update();
 }
