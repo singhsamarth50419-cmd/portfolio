@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
-    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Montserrat:wght@600;700;800;900&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
     rel="stylesheet"
   />
   <link rel="stylesheet" href="style.css" />
@@ -22,7 +22,8 @@
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
 
-  <!-- Starfield Background Canvas -->
+  <!-- Milky Way Night Sky Backdrop & Liquid Gloss Starfield Canvas -->
+  <div class="night-sky" id="night-sky" aria-hidden="true"></div>
   <canvas id="starfield" class="starfield" aria-hidden="true"></canvas>
   <div class="bg-vignette" aria-hidden="true"></div>
 
@@ -47,10 +48,6 @@
   ====================================================================== -->
   <header class="navbar" id="navbar">
     <div class="container navbar__inner">
-      <a href="#home" class="navbar__brand" aria-label="Samarth Singh Home">
-        <span class="brand-text">Samarth Singh</span>
-      </a>
-
       <nav class="navbar__nav" id="primary-nav" aria-label="Primary navigation">
         <ul class="nav-list">
           <li><a class="nav-link active" href="#home">Home</a></li>
@@ -102,26 +99,21 @@
     <section class="hero section" id="home" data-scene="hero" aria-labelledby="hero-title">
       <div class="container hero__inner">
         <div class="hero__content reveal is-visible">
-          <p class="hero__eyebrow">Hi, I am</p>
+          <div class="hero__lockup">
+            <div class="hero__name-meta" aria-hidden="true">
+              <span class="hero__eyebrow-tag">HI, I AM</span>
+              <span class="hero__name-rule"></span>
+            </div>
 
-          <h1 class="hero__title" id="hero-title">
-            <span class="hero__name-line">Samarth</span>
-            <span class="hero__name-line">Singh</span>
-          </h1>
+            <h1 class="hero__title" id="hero-title" aria-label="Samarth Singh">
+              <span class="hero__name-line hero__name-line--white">SAMAR<span class="hero__t-letter">T</span>H</span>
+              <span class="hero__name-line hero__name-line--gold">SINGH</span>
+            </h1>
+          </div>
 
           <p class="hero__designation">Software Engineer &amp; Web Developer</p>
 
           <div class="hero__cta-stack">
-            <a href="#projects" class="btn btn--white">
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
-                <polyline points="14 2 14 8 20 8" />
-                <line x1="16" y1="13" x2="8" y2="13" />
-                <line x1="16" y1="17" x2="8" y2="17" />
-              </svg>
-              <span>View Projects</span>
-            </a>
-
             <div class="hero__sub-actions">
               <div class="hero__socials" aria-label="Social links">
                 <a href="https://github.com/singhsamarth50419-cmd" target="_blank" rel="noopener noreferrer" class="social-btn" aria-label="GitHub">
@@ -150,10 +142,6 @@
           </div>
         </div>
       </div>
-
-      <a href="#tech-stack" class="scroll-mouse" aria-label="Scroll to Tech Stack">
-        <span class="scroll-mouse__wheel"></span>
-      </a>
     </section>
 
     <!-- ===================================================================
@@ -246,6 +234,8 @@
           <h2 class="section-heading__title" id="projects-title">Projects</h2>
           <p class="section-heading__hint">Selected web applications &amp; engineering builds</p>
         </div>
+
+        <div class="projects-stage" aria-hidden="true"></div>
 
         <div class="projects-grid">
           <article class="project-card project-card--pink reveal">

@@ -218,8 +218,9 @@ const keyStates = TECH_KEYS.map((tech, idx) => ({
   rgb: hexToRgb(tech.hex),
   row: Math.floor(idx / 6),
   col: idx % 6,
-  pop: 0,        // 0 = hidden inside blank board, 1 = full bulging height
+  pop: 0,        // 0 = blank black keycap on hero, 1 = full colored bulging keycap
   popTarget: 0,
+  reveal: 0,     // 0 = blank black key, 1 = vibrant colored key with logo
   press: 0,      // 0 = resting, 1 = fully depressed
   pressTarget: 0,
   glow: 0,
@@ -230,13 +231,74 @@ const keyStates = TECH_KEYS.map((tech, idx) => ({
 const hotkeyToIdx = new Map();
 keyStates.forEach((k) => hotkeyToIdx.set(k.tech.hotkey.toUpperCase(), k.idx));
 
-/* Pre-rasterize crisp white SVG logos to images for ultra-fast perspective drawing */
+let heroPortraitReady = false;
+let kbDirty = true;
+
+/* Pre-bake 24 rounded portrait keycap tiles ONCE (eliminates per-frame clipping & gradients!) */
+function bakePortraitSlices(img) {
+  const COLS = 6, ROWS = 4, PITCH = 68;
+  const GRID_W = COLS * PITCH;
+  const GRID_H = ROWS * PITCH;
+  const HALF = 29.0;
+  const SIZE = 136;
+  const scaleX = img.naturalWidth / GRID_W;
+  const scaleY = img.naturalHeight / GRID_H;
+  const clipRing = makeRoundedRing(HALF, HALF, 8.8, 6);
+  const toPx = (v) => ((v + HALF) / (HALF * 2)) * SIZE;
+
+  for (const ks of keyStates) {
+    const kx = (ks.col - (COLS - 1) / 2) * PITCH;
+    const ky = (ks.row - (ROWS - 1) / 2) * PITCH;
+    const c = document.createElement("canvas");
+    c.width = SIZE;
+    c.height = SIZE;
+    const sctx = c.getContext("2d");
+
+    sctx.beginPath();
+    sctx.moveTo(toPx(clipRing[0].x), toPx(clipRing[0].y));
+    for (let i = 1; i < clipRing.length; i++) sctx.lineTo(toPx(clipRing[i].x), toPx(clipRing[i].y));
+    sctx.closePath();
+    sctx.clip();
+
+    const sx = (kx - HALF + GRID_W / 2) * scaleX;
+    const sy = (ky - HALF + GRID_H / 2) * scaleY;
+    const sw = HALF * 2 * scaleX;
+    const sh = HALF * 2 * scaleY;
+    sctx.drawImage(img, sx, sy, sw, sh, 0, 0, SIZE, SIZE);
+
+    // Pre-bake 3D sculpted bevel shading and soft top-left studio sheen
+    const r = SIZE / 2;
+    const bevelShade = sctx.createRadialGradient(r, r, r * 0.56, r, r, r * 1.15);
+    bevelShade.addColorStop(0, "rgba(0,0,0,0)");
+    bevelShade.addColorStop(0.76, "rgba(6,8,14,0.24)");
+    bevelShade.addColorStop(1, "rgba(4,6,10,0.62)");
+    sctx.fillStyle = bevelShade;
+    sctx.fillRect(0, 0, SIZE, SIZE);
+
+    const sheen = sctx.createLinearGradient(0, 0, SIZE, SIZE);
+    sheen.addColorStop(0, "rgba(255,255,255,0.14)");
+    sheen.addColorStop(0.45, "rgba(255,255,255,0)");
+    sheen.addColorStop(1, "rgba(0,0,0,0.18)");
+    sctx.fillStyle = sheen;
+    sctx.fillRect(0, 0, SIZE, SIZE);
+
+    ks.portraitSlice = c;
+  }
+  heroPortraitReady = true;
+  kbDirty = true;
+}
+
+/* Pre-rasterize crisp white SVG logos + Hero portrait for ultra-fast drawing */
 function loadKeyLogos() {
   for (const ks of keyStates) {
     const img = new Image();
     img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(ks.tech.svg);
-    img.onload = () => { ks.logoImg = img; };
+    img.onload = () => { ks.logoImg = img; kbDirty = true; };
   }
+
+  const portrait = new Image();
+  portrait.src = "assets/hero-portrait.png";
+  portrait.onload = () => bakePortraitSlices(portrait);
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -247,6 +309,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initKeyboardEngine();
   initPhysicalKeyboardSupport();
   initSoundToggle();
+  preloadKeySounds();
   initNavbar();
   initActiveSectionTracking();
   initRevealAnimations();
@@ -268,39 +331,116 @@ function initA11yButtons() {
     b.type = "button";
     b.textContent = `${ks.tech.name} (${ks.tech.hotkey}): ${ks.tech.desc}`;
     b.addEventListener("focus", () => { hoveredIdx = ks.idx; });
-    b.addEventListener("click", () => triggerKeyPress(ks.idx));
+    b.addEventListener("click", () => triggerKeyPress(ks.idx, true));
     host.appendChild(b);
   });
 }
 
-/* 1. Drifting Starfield Canvas */
+/* 1. Milky Way Twinkling Stars + Liquid Gloss Cursor Trail (GPU-friendly, zero per-frame gradients!) */
 function initStarfield() {
   const canvas = document.getElementById("starfield");
   if (!canvas) return;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
 
+  const skyEl = document.getElementById("night-sky");
   const prefersReduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   let w = 0, h = 0, stars = [];
 
+  // Pre-bake 3 soft glossy liquid sheen sprites ONCE (eliminates per-frame createRadialGradient!)
+  const makeFluidSprite = (stops) => {
+    const size = 128;
+    const c = document.createElement("canvas");
+    c.width = size;
+    c.height = size;
+    const g = c.getContext("2d").createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+    for (const [pos, col] of stops) g.addColorStop(pos, col);
+    c.getContext("2d").fillStyle = g;
+    c.getContext("2d").fillRect(0, 0, size, size);
+    return c;
+  };
+
+  const sprSapphire = makeFluidSprite([
+    [0, "rgba(95, 95, 102, 0.14)"],
+    [0.36, "rgba(62, 62, 68, 0.08)"],
+    [0.72, "rgba(34, 34, 38, 0.03)"],
+    [1, "rgba(0, 0, 0, 0)"],
+  ]);
+  const sprNebula = makeFluidSprite([
+    [0, "rgba(82, 82, 88, 0.12)"],
+    [0.38, "rgba(52, 52, 58, 0.06)"],
+    [0.74, "rgba(28, 28, 32, 0.02)"],
+    [1, "rgba(0, 0, 0, 0)"],
+  ]);
+  const sprPearl = makeFluidSprite([
+    [0, "rgba(130, 130, 138, 0.14)"],
+    [0.24, "rgba(88, 88, 95, 0.08)"],
+    [0.58, "rgba(48, 48, 54, 0.03)"],
+    [1, "rgba(0, 0, 0, 0)"],
+  ]);
+
+  // Fluid spring-chain cursor state
+  const NODE_COUNT = 12;
+  let ptrX = -999, ptrY = -999, hasPtr = false;
+  let smoothSkyX = 0, smoothSkyY = 0;
+  let fluidEnergy = 0;
+  let lastMoveTime = 0;
+  const nodes = Array.from({ length: NODE_COUNT }, () => ({ x: -999, y: -999, vx: 0, vy: 0 }));
+
+  if (!prefersReduced) {
+    window.addEventListener("pointermove", (e) => {
+      const first = !hasPtr;
+      ptrX = e.clientX;
+      ptrY = e.clientY;
+      hasPtr = true;
+      lastMoveTime = performance.now();
+      fluidEnergy = 1;
+      if (first) {
+        for (const n of nodes) { n.x = ptrX; n.y = ptrY; n.vx = 0; n.vy = 0; }
+      }
+    }, { passive: true });
+
+    document.addEventListener("pointerleave", () => {
+      hasPtr = false;
+    });
+  }
+
   const resize = () => {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.25);
     w = window.innerWidth;
     h = window.innerHeight;
     canvas.width = Math.floor(w * dpr);
     canvas.height = Math.floor(h * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const n = Math.min(140, Math.floor((w * h) / 10500));
+    const n = Math.min(72, Math.floor((w * h) / 16500));
     stars = Array.from({ length: n }, () => ({
       x: Math.random() * w, y: Math.random() * h,
-      r: Math.random() * 1.35 + 0.3, a: Math.random() * 0.58 + 0.14,
-      vx: (Math.random() - 0.5) * 0.05, vy: -(Math.random() * 0.09 + 0.02),
+      r: Math.random() * 1.45 + 0.35, a: Math.random() * 0.62 + 0.18,
+      vx: (Math.random() - 0.5) * 0.04, vy: -(Math.random() * 0.07 + 0.015),
       phase: Math.random() * Math.PI * 2,
+      blue: Math.random() > 0.55,
     }));
   };
 
+  let lastT = performance.now();
   const draw = (t) => {
+    const dt = Math.min(0.05, (t - lastT) / 1000);
+    lastT = t;
     ctx.clearRect(0, 0, w, h);
+
+    // 1. Subtle deep-sky liquid parallax shift on the Milky Way photo
+    if (!prefersReduced && skyEl) {
+      const targetSkyX = hasPtr ? (0.5 - ptrX / Math.max(1, w)) * 28 : 0;
+      const targetSkyY = hasPtr ? (0.5 - ptrY / Math.max(1, h)) * 20 : 0;
+      const pf = 1 - Math.exp(-dt * 2.8);
+      if (Math.abs(targetSkyX - smoothSkyX) > 0.04 || Math.abs(targetSkyY - smoothSkyY) > 0.04) {
+        smoothSkyX = lerp(smoothSkyX, targetSkyX, pf);
+        smoothSkyY = lerp(smoothSkyY, targetSkyY, pf);
+        skyEl.style.transform = `translate3d(${smoothSkyX.toFixed(2)}px, ${smoothSkyY.toFixed(2)}px, 0)`;
+      }
+    }
+
+    // 2. Crisp twinkling foreground stars floating over the Milky Way
     for (const s of stars) {
       if (!prefersReduced) {
         s.x += s.vx; s.y += s.vy;
@@ -308,13 +448,85 @@ function initStarfield() {
         if (s.x < -4) s.x = w + 4;
         if (s.x > w + 4) s.x = -4;
       }
-      const tw = prefersReduced ? 1 : 0.65 + 0.35 * Math.sin(t * 0.0017 + s.phase);
+      const tw = prefersReduced ? 1 : 0.6 + 0.4 * Math.sin(t * 0.002 + s.phase);
       ctx.globalAlpha = s.a * tw;
-      ctx.fillStyle = s.r > 1.2 ? "#bfdbfe" : "#f1f5f9";
+      ctx.fillStyle = s.blue ? "#d4d4d8" : "#ffffff";
       ctx.beginPath();
       ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
       ctx.fill();
     }
+
+    // 3. Glossy liquid silk trail & expanding glass ripples when cursor moves
+    if (!prefersReduced) {
+      const idleMs = t - lastMoveTime;
+      const fadeGoal = hasPtr ? (idleMs < 600 ? 1 : Math.max(0.28, 1 - (idleMs - 600) / 1400)) : 0;
+      fluidEnergy = lerp(fluidEnergy, fadeGoal, 1 - Math.exp(-dt * (hasPtr ? 4.2 : 2.2)));
+
+      if (hasPtr || fluidEnergy > 0.015) {
+        const headFollow = 1 - Math.exp(-dt * 12);
+        const tailFollow = 1 - Math.exp(-dt * 16);
+        nodes[0].vx = (ptrX - nodes[0].x) * headFollow;
+        nodes[0].vy = (ptrY - nodes[0].y) * headFollow;
+        nodes[0].x += nodes[0].vx;
+        nodes[0].y += nodes[0].vy;
+
+        for (let i = 1; i < NODE_COUNT; i++) {
+          const prev = nodes[i - 1];
+          const cur = nodes[i];
+          const nx = (prev.x - cur.x) * tailFollow;
+          const ny = (prev.y - cur.y) * tailFollow;
+          cur.vx = lerp(cur.vx, nx, 0.45);
+          cur.vy = lerp(cur.vy, ny, 0.45);
+          cur.x += cur.vx;
+          cur.y += cur.vy;
+        }
+
+        ctx.save();
+        ctx.globalCompositeOperation = "screen";
+
+        // Draw trailing liquid sheen blobs from tail -> head
+        for (let i = NODE_COUNT - 1; i >= 0; i--) {
+          const nd = nodes[i];
+          const frac = 1 - i / NODE_COUNT;
+          const speed = Math.hypot(nd.vx, nd.vy);
+          const stretch = Math.min(1.85, 1 + speed * 0.045);
+          const squash = 1 / Math.sqrt(stretch);
+          const angle = speed > 0.35 ? Math.atan2(nd.vy, nd.vx) : 0;
+          const baseRadius = (135 - i * 6.5) * (0.85 + Math.min(speed * 0.012, 0.25));
+          const sprite = i === 0 ? sprPearl : (i % 2 === 0 ? sprSapphire : sprNebula);
+
+          ctx.save();
+          ctx.translate(nd.x, nd.y);
+          ctx.rotate(angle);
+          ctx.scale(stretch, squash);
+          ctx.globalAlpha = clamp(fluidEnergy * (0.28 + frac * 0.56) * (i === 0 ? 1 : 0.72), 0, 1);
+          ctx.drawImage(sprite, -baseRadius, -baseRadius, baseRadius * 2, baseRadius * 2);
+          ctx.restore();
+        }
+
+        // Subtle curved glossy caustic crescent right over the leading fluid drop
+        const lead = nodes[0];
+        const lSpeed = Math.hypot(lead.vx, lead.vy);
+        if (fluidEnergy > 0.08) {
+          const lAngle = lSpeed > 0.5 ? Math.atan2(lead.vy, lead.vx) : -0.75;
+          const arcR = 46 + Math.min(lSpeed * 1.1, 28);
+          ctx.save();
+          ctx.translate(lead.x, lead.y);
+          ctx.rotate(lAngle);
+          ctx.globalAlpha = clamp(fluidEnergy * (0.08 + Math.min(lSpeed * 0.008, 0.12)), 0, 0.2);
+          ctx.strokeStyle = "#71717a";
+          ctx.lineWidth = 1.6;
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          ctx.arc(0, 0, arcR, -0.75, 0.75);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        ctx.restore();
+      }
+    }
+
     ctx.globalAlpha = 1;
     if (!prefersReduced) requestAnimationFrame(draw);
   };
@@ -328,21 +540,25 @@ function setKeysRevealed(reveal) {
   if (keysRevealed === reveal) return;
   keysRevealed = reveal;
   revealStartTime = performance.now();
+  kbDirty = true;
   if (!reveal) {
     lockedIdx = -1;
     hoveredIdx = -1;
   }
 }
 
-function triggerKeyPress(idx) {
+function triggerKeyPress(idx, fromGesture = true) {
   const ks = keyStates[idx];
   if (!ks) return;
-  if (!keysRevealed) setKeysRevealed(true);
-  lockedIdx = idx;
+  if (keysRevealed) lockedIdx = idx;
   ks.pressTarget = 1;
   ks.glow = 1;
-  playKeyClick();
-  window.setTimeout(() => { ks.pressTarget = 0; }, 165);
+  kbDirty = true;
+  playKeyClick(idx, fromGesture);
+  window.setTimeout(() => {
+    ks.pressTarget = 0;
+    kbDirty = true;
+  }, 145);
 }
 
 /* Physical keyboard typing presses the exact matching 3D keycap! */
@@ -354,7 +570,7 @@ function initPhysicalKeyboardSupport() {
     const ch = e.key.toUpperCase();
     let idx = hotkeyToIdx.has(ch) ? hotkeyToIdx.get(ch) : hotkeyToIdx.get(aliases[ch]);
     if (idx === undefined && /^[0-9]$/.test(ch)) idx = Number(ch) % keyStates.length;
-    if (idx !== undefined) triggerKeyPress(idx);
+    if (idx !== undefined) triggerKeyPress(idx, true);
   });
 }
 
@@ -397,59 +613,88 @@ function initKeyboardEngine() {
   const VIEW = norm3([0, 0.65, 0.76]);
   const H1 = norm3([L1[0] + VIEW[0], L1[1] + VIEW[1], L1[2] + VIEW[2]]);
 
-  // Pre-build smooth rounded rings (balanced 60-120fps speed + zero visible corner facets!)
-  const UNIT_CASE_RING = makeRoundedRing(1, 1, 0.14, 8);
-  const KEY_BOT_RING = makeRoundedRing(31.4, 31.4, 9.6, 6);
-  const KEY_MID_RING = makeRoundedRing(27.0, 27.0, 8.6, 6);
-  const KEY_TOP_RING = makeRoundedRing(22.2, 22.2, 7.6, 6);
+  // Smooth rounded rings with lower facet count (2× fewer polygons, still silky curves!)
+  const UNIT_CASE_RING = makeRoundedRing(1, 1, 0.14, 5);
+  const KEY_BOT_RING = makeRoundedRing(31.4, 31.4, 9.6, 3);
+  const KEY_MID_RING = makeRoundedRing(27.0, 27.0, 8.6, 3);
+  const KEY_PORTRAIT_RING = makeRoundedRing(29.0, 29.0, 8.8, 3);
+  const KEY_TOP_RING = makeRoundedRing(22.2, 22.2, 7.6, 3);
   const CASE_RGB = [22, 25, 32];
+  const BLACK_KEY_RGB = [30, 34, 44];
 
-  const resize = () => {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
-    vw = window.innerWidth;
-    vh = window.innerHeight;
-    canvas.width = Math.floor(vw * dpr);
-    canvas.height = Math.floor(vh * dpr);
-  };
-  resize();
-  window.addEventListener("resize", resize);
+  // Cached section layout offsets (avoids forcing layout reads every animation frame!)
+  let cachedAnchors = [];
+  let cachedTriggerY = 0;
+  let cachedHideY = 0;
+  let cachedKeyframes = [];
+  const sectionOrder = [sections.home, sections.stack, sections.exp, sections.projects, sections.contact];
 
-  // Camera state (smoothly lerped between sections)
-  const cam = { cx: vw * 0.68, cy: vh * 0.54, scale: 1.0, rx: 56, ry: -4, rz: -42, opacity: 0 };
-
-  const getCamTarget = () => {
+  const updateMetrics = () => {
     const mobile = vw <= 860;
     const baseScale = mobile
       ? Math.min(vw / 560, 0.78)
       : Math.min(vw / 1180, vh / 780, 1.18);
+    const heroScale = mobile ? baseScale * 0.96 : Math.min(baseScale * 1.46, (vw * 0.44) / 442);
 
-    const keyframes = [
-      { el: sections.home, s: { cx: mobile ? vw * 0.5 : vw * 0.68, cy: mobile ? vh * 0.76 : vh * 0.54, scale: baseScale * 0.94, rx: 57, ry: -4, rz: -42, opacity: mobile ? 0.42 : 0.62 } },
-      { el: sections.stack, s: { cx: vw * 0.51, cy: mobile ? vh * 0.46 : vh * 0.51, scale: baseScale * 1.12, rx: 54, ry: -2, rz: -42, opacity: 1.0 } },
-      { el: sections.exp, s: { cx: vw * 0.5, cy: vh * 0.52, scale: baseScale * 0.92, rx: 59, ry: 4, rz: 32, opacity: 0.28 } },
-      { el: sections.projects, s: { cx: vw * 0.5, cy: vh * 0.34, scale: baseScale * 0.84, rx: 55, ry: -2, rz: -34, opacity: 0.22 } },
-      { el: sections.contact, s: { cx: vw * 0.5, cy: vh * 0.62, scale: baseScale * 0.76, rx: 58, ry: 0, rz: -40, opacity: 0.14 } },
-    ].filter((k) => k.el);
+    const states = [
+      { cx: mobile ? vw * 0.5 : vw * 0.65, cy: mobile ? vh * 0.76 : vh * 0.51, scale: heroScale, rx: 0, ry: 0, rz: 0, opacity: mobile ? 0.68 : 0.96 },
+      { cx: vw * 0.51, cy: mobile ? vh * 0.46 : vh * 0.51, scale: baseScale * 1.12, rx: 54, ry: -2, rz: -42, opacity: 1.0 },
+      { cx: vw * 0.5, cy: vh * 0.52, scale: baseScale * 0.92, rx: 59, ry: 4, rz: 32, opacity: 0.28 },
+      { cx: vw * 0.5, cy: mobile ? vh * 0.42 : vh * 0.44, scale: baseScale * (mobile ? 0.68 : 0.80), rx: 53, ry: -2, rz: -34, opacity: 0.98 },
+      { cx: vw * 0.5, cy: vh * 0.62, scale: baseScale * 0.76, rx: 58, ry: 0, rz: -40, opacity: 0.14 },
+    ];
 
+    cachedKeyframes = [];
+    for (let i = 0; i < sectionOrder.length; i++) {
+      const el = sectionOrder[i];
+      if (!el) continue;
+      cachedKeyframes.push({ y: el.offsetTop + Math.min(el.offsetHeight * 0.42, 360), s: states[i] });
+    }
+    if (sections.stack) {
+      cachedTriggerY = sections.stack.offsetTop - vh * 0.62;
+      cachedHideY = sections.stack.offsetTop - vh * 0.78;
+    }
+    cachedAnchors = cachedKeyframes;
+    kbDirty = true;
+  };
+
+  const resize = () => {
+    dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    vw = window.innerWidth;
+    vh = window.innerHeight;
+    canvas.width = Math.floor(vw * dpr);
+    canvas.height = Math.floor(vh * dpr);
+    updateMetrics();
+  };
+  resize();
+  window.addEventListener("resize", resize);
+  window.addEventListener("load", updateMetrics);
+  window.addEventListener("scroll", () => { kbDirty = true; }, { passive: true });
+
+  // Camera state (starts dead straight horizontally beside name on hero, lerps smoothly between sections)
+  const initState = cachedAnchors[0] ? cachedAnchors[0].s : { cx: vw * 0.65, cy: vh * 0.51, scale: 1, rx: 0, ry: 0, rz: 0, opacity: 0.96 };
+  const cam = { ...initState, opacity: 0 };
+
+  const getCamTarget = () => {
     const scrollY = window.scrollY;
     const scrollCenter = scrollY + vh * 0.48;
 
-    // Trigger wave pop-out when entering Tech Stack (blank board -> bulging keys!)
+    // Trigger wave pop-out when entering Tech Stack
     if (!prefersReduced && sections.stack) {
-      const triggerY = sections.stack.offsetTop - vh * 0.62;
-      const hideY = sections.stack.offsetTop - vh * 0.78;
-      if (scrollY >= triggerY && !keysRevealed) setKeysRevealed(true);
-      else if (scrollY <= hideY && keysRevealed) setKeysRevealed(false);
+      if (scrollY >= cachedTriggerY && !keysRevealed) setKeysRevealed(true);
+      else if (scrollY <= cachedHideY && keysRevealed) setKeysRevealed(false);
     }
 
-    const anchors = keyframes.map((k) => ({
-      y: k.el.offsetTop + Math.min(k.el.offsetHeight * 0.42, 360),
-      s: k.s,
-    }));
+    const anchors = cachedAnchors;
+    if (!anchors.length) return { ...cam, interactive: false };
+    // Smooth Bongo Cat visibility strictly around the Projects section
+    const catDist = anchors[3] ? Math.abs(scrollCenter - anchors[3].y) : 99999;
+    const rawCat = clamp((vh * 0.60 - catDist) / (vh * 0.24), 0, 1);
+    const catAlpha = rawCat * rawCat * (3 - 2 * rawCat);
 
-    if (scrollCenter <= anchors[0].y) return { ...anchors[0].s, interactive: false };
+    if (scrollCenter <= anchors[0].y) return { ...anchors[0].s, interactive: true, catAlpha };
     const last = anchors[anchors.length - 1];
-    if (scrollCenter >= last.y) return { ...last.s, interactive: false };
+    if (scrollCenter >= last.y) return { ...last.s, interactive: false, catAlpha };
 
     let i = 0;
     for (; i < anchors.length - 1; i++) {
@@ -459,7 +704,7 @@ function initKeyboardEngine() {
     const rawT = clamp((scrollCenter - a.y) / Math.max(1, b.y - a.y), 0, 1);
     const t = rawT * rawT * (3 - 2 * rawT);
 
-    const interactive = Math.abs(scrollCenter - anchors[1].y) < vh * 0.56;
+    const interactive = anchors[1] ? scrollCenter <= anchors[1].y + vh * 0.56 : true;
     return {
       cx: lerp(a.s.cx, b.s.cx, t),
       cy: lerp(a.s.cy, b.s.cy, t),
@@ -469,12 +714,13 @@ function initKeyboardEngine() {
       rz: lerp(a.s.rz, b.s.rz, t),
       opacity: lerp(a.s.opacity, b.s.opacity, t),
       interactive,
+      catAlpha,
     };
   };
 
   if (prefersReduced) {
     setKeysRevealed(true);
-    keyStates.forEach((ks) => { ks.pop = 1; ks.popTarget = 1; });
+    keyStates.forEach((ks) => { ks.pop = 1; ks.popTarget = 1; ks.reveal = 1; });
   }
 
   /* Pointer tracking (hit-test sculpted keycaps without ever blocking real links/buttons!) */
@@ -485,10 +731,12 @@ function initKeyboardEngine() {
   window.addEventListener("pointermove", (e) => {
     mouseNX = (e.clientX / vw - 0.5) * 2;
     mouseNY = (e.clientY / vh - 0.5) * 2;
+    if (window.scrollY > vh * 0.08) kbDirty = true;
     if (!isCanvasInteractive || isOverUI(e.target)) {
       if (hoveredIdx !== -1) {
         hoveredIdx = -1;
         document.body.style.cursor = "";
+        kbDirty = true;
       }
       return;
     }
@@ -497,7 +745,7 @@ function initKeyboardEngine() {
     // Check front-to-back in reverse draw order
     for (let i = keyStates.length - 1; i >= 0; i--) {
       const ks = keyStates[i];
-      if (ks.pop > 0.35 && ks.hitPoly.length > 2 && pointInPoly(e.clientX, e.clientY, ks.hitPoly)) {
+      if (ks.hitPoly.length > 2 && pointInPoly(e.clientX, e.clientY, ks.hitPoly)) {
         found = ks.idx;
         break;
       }
@@ -505,6 +753,8 @@ function initKeyboardEngine() {
     if (found !== hoveredIdx) {
       hoveredIdx = found;
       document.body.style.cursor = found >= 0 ? "pointer" : "";
+      if (found >= 0) triggerKeyPress(found, false);
+      kbDirty = true;
     }
   }, { passive: true });
 
@@ -512,8 +762,8 @@ function initKeyboardEngine() {
     if (!isCanvasInteractive || isOverUI(e.target)) return;
     for (let i = keyStates.length - 1; i >= 0; i--) {
       const ks = keyStates[i];
-      if (ks.pop > 0.35 && ks.hitPoly.length > 2 && pointInPoly(e.clientX, e.clientY, ks.hitPoly)) {
-        triggerKeyPress(ks.idx);
+      if (ks.hitPoly.length > 2 && pointInPoly(e.clientX, e.clientY, ks.hitPoly)) {
+        triggerKeyPress(ks.idx, true);
         break;
       }
     }
@@ -578,27 +828,20 @@ function initKeyboardEngine() {
     }
     quads.sort((a, b) => a.midY - b.midY);
 
+    const aoMid = (aoBot + aoTop) * 0.5;
     for (const q of quads) {
-      const grad = ctx.createLinearGradient(
-        (q.b0.x + q.b1.x) * 0.5, (q.b0.y + q.b1.y) * 0.5,
-        (q.t0.x + q.t1.x) * 0.5, (q.t0.y + q.t1.y) * 0.5
-      );
-      const cBot = shadeColor(rgb, q.diff * aoBot, q.spec * 0.35);
-      const cTop = shadeColor(rgb, q.diff * aoTop, q.spec);
-      grad.addColorStop(0, cBot);
-      grad.addColorStop(1, cTop);
-
+      // Solid shaded fill per facet (eliminates ~1,300 gradient allocations per frame!)
+      const col = shadeColor(rgb, q.diff * aoMid, q.spec * 0.68);
       ctx.beginPath();
       ctx.moveTo(q.b0.x, q.b0.y);
       ctx.lineTo(q.b1.x, q.b1.y);
       ctx.lineTo(q.t1.x, q.t1.y);
       ctx.lineTo(q.t0.x, q.t0.y);
       ctx.closePath();
-      ctx.fillStyle = grad;
+      ctx.fillStyle = col;
       ctx.fill();
-      // Match gradient on stroke for zero vertical facet striping & seamless glossy corners!
-      ctx.strokeStyle = grad;
-      ctx.lineWidth = 0.85;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 0.65;
       ctx.stroke();
     }
     return topP;
@@ -662,10 +905,146 @@ function initKeyboardEngine() {
   const PITCH = 68;
   const COLS = 6;
   const ROWS = 4;
-  const HALF_W = (COLS * PITCH) / 2 + 17;
-  const HALF_H = (ROWS * PITCH) / 2 + 17;
-  const INNER_W = (COLS * PITCH) / 2 + 5;
-  const INNER_H = (ROWS * PITCH) / 2 + 5;
+  const GRID_W = COLS * PITCH;
+  const GRID_H = ROWS * PITCH;
+  const HALF_W = GRID_W / 2 + 17;
+  const HALF_H = GRID_H / 2 + 17;
+  const INNER_W = GRID_W / 2 + 5;
+  const INNER_H = GRID_H / 2 + 5;
+
+  /* Cute Bongo Cat mascot tapping the 3D keyboard in the Projects section */
+  const CAT_LEFT_KEY = 4;   // JavaScript (top row)
+  const CAT_RIGHT_KEY = 11; // React (upper-right edge)
+
+  const drawBongoCatBody = (anchor, sc, alpha, bobY, tiltRad) => {
+    const slideY = (1 - alpha) * 44 * sc;
+    ctx.save();
+    ctx.translate(anchor.x, anchor.y + slideY + bobY * sc);
+    ctx.rotate(tiltRad);
+    ctx.scale(sc, sc);
+    ctx.globalAlpha = clamp(cam.opacity * alpha, 0, 1);
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+
+    // Soft drop shadow behind cat head
+    ctx.fillStyle = "rgba(0,0,0,0.28)";
+    ctx.beginPath();
+    ctx.ellipse(0, 6, 86, 52, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+
+    // Seamless chubby white cat silhouette (body + pointed ears)
+    ctx.fillStyle = "#ffffff";
+    ctx.strokeStyle = "#0b0e14";
+    ctx.lineWidth = 4.6;
+    ctx.beginPath();
+    ctx.moveTo(-92, 40);
+    ctx.quadraticCurveTo(-84, -30, -56, -42);
+    ctx.lineTo(-48, -76);
+    ctx.lineTo(-22, -48);
+    ctx.quadraticCurveTo(0, -54, 24, -46);
+    ctx.lineTo(52, -74);
+    ctx.lineTo(58, -36);
+    ctx.quadraticCurveTo(86, -18, 92, 42);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Soft rosy cheek blushes
+    ctx.fillStyle = "rgba(249, 168, 212, 0.58)";
+    ctx.beginPath();
+    ctx.ellipse(-36, -6, 10, 5.5, 0, 0, Math.PI * 2);
+    ctx.ellipse(34, -4, 10, 5.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cute black dot eyes
+    ctx.fillStyle = "#0b0e14";
+    ctx.beginPath();
+    ctx.arc(-22, -16, 4.6, 0, Math.PI * 2);
+    ctx.arc(20, -14, 4.6, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Tiny white eye shine
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(-23.5, -17.5, 1.5, 0, Math.PI * 2);
+    ctx.arc(18.5, -15.5, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Classic cute "ω" cat mouth
+    ctx.strokeStyle = "#0b0e14";
+    ctx.lineWidth = 3.2;
+    ctx.beginPath();
+    ctx.moveTo(-11, -10);
+    ctx.quadraticCurveTo(-5.5, -1, -1, -8);
+    ctx.quadraticCurveTo(4, -1, 9, -9);
+    ctx.stroke();
+
+    ctx.restore();
+  };
+
+  const drawBongoCatPaw = (shoulder, target, sc, alpha, isDown, pressAmt, isLeft) => {
+    const slideY = (1 - alpha) * 44 * sc;
+    const liftY = isDown ? 0 : -28 * sc;
+    const px = lerp(shoulder.x, target.x, 0.88);
+    const py = lerp(shoulder.y, target.y, 0.88) + slideY + liftY;
+    const dx = target.x - shoulder.x;
+    const dy = target.y - shoulder.y;
+    const angle = Math.atan2(dy, dx) - Math.PI * 0.5;
+
+    ctx.save();
+    ctx.globalAlpha = clamp(cam.opacity * alpha, 0, 1);
+
+    // Subtle tap shadow on keycap when paw slams down
+    if (pressAmt > 0.2) {
+      ctx.fillStyle = `rgba(0,0,0,${(pressAmt * 0.34).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.ellipse(target.x, target.y + 4 * sc, 21 * sc, 12 * sc, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Little impact lines right as the paw taps the key!
+    if (pressAmt > 0.65) {
+      const fx = isLeft ? -1 : 1;
+      ctx.strokeStyle = `rgba(255,255,255,${((pressAmt - 0.55) * 1.4).toFixed(2)})`;
+      ctx.lineWidth = 2.4 * sc;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(target.x + fx * 24 * sc, target.y - 8 * sc);
+      ctx.lineTo(target.x + fx * 34 * sc, target.y - 16 * sc);
+      ctx.moveTo(target.x + fx * 26 * sc, target.y + 4 * sc);
+      ctx.lineTo(target.x + fx * 36 * sc, target.y + 4 * sc);
+      ctx.stroke();
+    }
+
+    ctx.translate(px, py);
+    ctx.rotate(angle * 0.55);
+    ctx.scale(sc, sc);
+    ctx.fillStyle = "#ffffff";
+    ctx.strokeStyle = "#0b0e14";
+    ctx.lineWidth = 4.2;
+    ctx.lineJoin = "round";
+
+    // Plump white paw
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 19, 23, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Cute pink toe-beans visible when raised!
+    if (!isDown) {
+      ctx.fillStyle = "#f9a8d4";
+      ctx.beginPath();
+      ctx.ellipse(0, 5, 7.5, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(-8.5, -5, 3.6, 0, Math.PI * 2);
+      ctx.arc(0, -8.5, 3.6, 0, Math.PI * 2);
+      ctx.arc(8.5, -5, 3.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  };
 
   /* Elastic spring ease-out for pop-in wave */
   const easeOutBack = (t) => {
@@ -674,21 +1053,90 @@ function initKeyboardEngine() {
   };
 
   let lastTime = performance.now();
+  const sortedKeys = [...keyStates];
 
   const frame = (now) => {
     const dt = Math.min(0.05, (now - lastTime) / 1000);
     lastTime = now;
 
-    // Lerp camera smoothly toward active section
+    // Frame-rate independent smooth camera lerp
     const tgt = getCamTarget();
-    const cf = prefersReduced ? 1 : 0.088;
-    cam.cx = lerp(cam.cx, tgt.cx, cf);
-    cam.cy = lerp(cam.cy, tgt.cy, cf);
-    cam.scale = lerp(cam.scale, tgt.scale, cf);
-    cam.rx = lerp(cam.rx, tgt.rx + (prefersReduced ? 0 : -mouseNY * 3.2), cf);
-    cam.ry = lerp(cam.ry, tgt.ry + (prefersReduced ? 0 : mouseNX * 4.5), cf);
-    cam.rz = lerp(cam.rz, tgt.rz, cf);
-    cam.opacity = lerp(cam.opacity, tgt.opacity, cf);
+    const catAlpha = tgt.catAlpha || 0;
+    const catActive = catAlpha > 0.01;
+    const catPhase = (now * 0.0042) % 2;
+    const catLeftPress = (catActive && !prefersReduced && catPhase < 1) ? Math.sin(catPhase * Math.PI) : 0;
+    const catRightPress = (catActive && !prefersReduced && catPhase >= 1) ? Math.sin((catPhase - 1) * Math.PI) : 0;
+
+    const tilt = prefersReduced ? 0 : clamp((window.scrollY - vh * 0.08) / (vh * 0.25), 0, 1);
+    const tgtRx = tgt.rx + (-mouseNY * 3.2 * tilt);
+    const tgtRy = tgt.ry + (mouseNX * 4.5 * tilt);
+
+    const camMoving =
+      Math.abs(cam.cx - tgt.cx) > 0.08 ||
+      Math.abs(cam.cy - tgt.cy) > 0.08 ||
+      Math.abs(cam.scale - tgt.scale) > 0.002 ||
+      Math.abs(cam.rx - tgtRx) > 0.02 ||
+      Math.abs(cam.ry - tgtRy) > 0.02 ||
+      Math.abs(cam.rz - tgt.rz) > 0.02 ||
+      Math.abs(cam.opacity - tgt.opacity) > 0.004;
+
+    const elapsed = (now - revealStartTime);
+    let keysMoving = false;
+    for (const ks of keyStates) {
+      if (prefersReduced) {
+        if (ks.reveal !== 1) keysMoving = true;
+        ks.reveal = 1;
+        ks.pop = 1;
+      } else if (keysRevealed) {
+        if (elapsed < 1400) keysMoving = true;
+        if (ks.reveal !== 1 || elapsed < 1500) {
+          const delay = ks.row * 165 + ks.col * 46;
+          const raw = clamp((elapsed - delay) / 480, 0, 1);
+          const nextRev = raw <= 0 ? 0 : easeOutBack(raw);
+          if (Math.abs(nextRev - ks.reveal) > 0.001) keysMoving = true;
+          ks.reveal = nextRev;
+          ks.pop = nextRev;
+        }
+      } else if (ks.reveal > 0.002) {
+        const delay = (23 - ks.idx) * 14;
+        const raw = clamp((elapsed - delay) / 280, 0, 1);
+        ks.reveal = Math.max(0, lerp(ks.reveal, 0, raw * 0.35 + (raw >= 1 ? 1 : 0)));
+        if (ks.reveal <= 0.002) ks.reveal = 0;
+        ks.pop = ks.reveal;
+        keysMoving = true;
+      }
+
+      const catKeyPress =
+        ks.idx === CAT_LEFT_KEY ? catLeftPress * 0.85 :
+        ks.idx === CAT_RIGHT_KEY ? catRightPress * 0.85 : 0;
+      const pressGoal = Math.max(ks.pressTarget, hoveredIdx === ks.idx ? 0.22 : 0, catKeyPress);
+      const glowGoal = Math.max(hoveredIdx === ks.idx ? 0.72 : 0, catKeyPress * 0.78);
+      if (Math.abs(ks.press - pressGoal) > 0.003 || pressGoal > 0) {
+        ks.press = lerp(ks.press, pressGoal, 1 - Math.exp(-dt * 18));
+        if (Math.abs(ks.press - pressGoal) <= 0.003) ks.press = pressGoal;
+        else keysMoving = true;
+      }
+      if (Math.abs(ks.glow - glowGoal) > 0.004 || glowGoal > 0) {
+        ks.glow = lerp(ks.glow, glowGoal, 1 - Math.exp(-dt * 10));
+        if (Math.abs(ks.glow - glowGoal) <= 0.004) ks.glow = glowGoal;
+        else keysMoving = true;
+      }
+    }
+
+    if (!kbDirty && !camMoving && !keysMoving && !catActive) {
+      requestAnimationFrame(frame);
+      return;
+    }
+    kbDirty = false;
+
+    const cf = prefersReduced ? 1 : 1 - Math.exp(-dt * 5.6);
+    cam.cx = camMoving ? lerp(cam.cx, tgt.cx, cf) : tgt.cx;
+    cam.cy = camMoving ? lerp(cam.cy, tgt.cy, cf) : tgt.cy;
+    cam.scale = camMoving ? lerp(cam.scale, tgt.scale, cf) : tgt.scale;
+    cam.rx = camMoving ? lerp(cam.rx, tgtRx, cf) : tgtRx;
+    cam.ry = camMoving ? lerp(cam.ry, tgtRy, cf) : tgtRy;
+    cam.rz = camMoving ? lerp(cam.rz, tgt.rz, cf) : tgt.rz;
+    cam.opacity = camMoving ? lerp(cam.opacity, tgt.opacity, cf) : tgt.opacity;
     isCanvasInteractive = tgt.interactive;
     if (!isCanvasInteractive && hoveredIdx !== -1) {
       hoveredIdx = -1;
@@ -707,71 +1155,61 @@ function initKeyboardEngine() {
     ctx.globalAlpha = clamp(cam.opacity, 0, 1);
     const { project } = makeProjector(cam);
 
-    // 1. Tight chassis contact shadow directly under the slab footprint (no outer circle halo!)
-    const baseFootprint = UNIT_CASE_RING.map((p) => project(p.x * HALF_W * 1.015 + 4, p.y * HALF_H * 1.015 + 8, -38));
-    ctx.save();
-    ctx.shadowColor = "rgba(0,0,0,0.85)";
-    ctx.shadowBlur = 24;
-    fillPoly(baseFootprint, "rgba(0,0,0,0.72)");
-    ctx.restore();
+    // 1. Layered soft contact shadow under chassis (zero expensive shadowBlur pass!)
+    const shadowOuter = UNIT_CASE_RING.map((p) => project(p.x * HALF_W * 1.07 + 6, p.y * HALF_H * 1.07 + 14, -40));
+    fillPoly(shadowOuter, "rgba(0,0,0,0.28)");
+    const shadowInner = UNIT_CASE_RING.map((p) => project(p.x * HALF_W * 1.03 + 4, p.y * HALF_H * 1.03 + 9, -38));
+    fillPoly(shadowInner, "rgba(0,0,0,0.52)");
+
+    // Bongo Cat body & head peek out right above the top-right peak of the keyboard in Projects!
+    let catAnchor = null;
+    if (catActive) {
+      catAnchor = project(168, -110, 68);
+      const catBob = prefersReduced ? 0 : Math.sin(catPhase * Math.PI * 2) * 3.5;
+      drawBongoCatBody(catAnchor, cam.scale * 0.92, catAlpha, catBob, 0.16);
+    }
 
     // 2. Chunky Matte-Black Anodized CNC Keyboard Chassis (rounded beveled frustum!)
     drawFrustumBand(project, UNIT_CASE_RING, UNIT_CASE_RING, 0, 0, -34, -2, HALF_W * 1.01, HALF_H * 1.01, HALF_W, HALF_H, CASE_RGB, 0.14, 0.16, 0.45, 0.85);
     const caseTop = drawFrustumBand(project, UNIT_CASE_RING, UNIT_CASE_RING, 0, 0, -2, 6, HALF_W, HALF_H, HALF_W * 0.985, HALF_H * 0.985, [28, 32, 42], 0.9, 0.34, 0.82, 1.08);
     fillPoly(caseTop, "#181c25");
 
-    // 3. Recessed blank matte switch deck (looks like a clean sleek BLANK board before keys pop!)
-    const deckRing = UNIT_CASE_RING.map((p) => ({ x: p.x * INNER_W, y: p.y * INNER_H }));
-    const deckPts = deckRing.map((p) => project(p.x, p.y, 6.2));
-    const dGrad = ctx.createLinearGradient(deckPts[0].x, deckPts[0].y, deckPts[14].x, deckPts[14].y);
+    // 3. Recessed blank matte switch deck
+    const deckPts = UNIT_CASE_RING.map((p) => project(p.x * INNER_W, p.y * INNER_H, 6.2));
+    const opp = deckPts[Math.floor(deckPts.length / 2)];
+    const dGrad = ctx.createLinearGradient(deckPts[0].x, deckPts[0].y, opp.x, opp.y);
     dGrad.addColorStop(0, "#090b10");
     dGrad.addColorStop(1, "#121620");
     fillPoly(deckPts, dGrad);
 
-    // Animate each key's pop-in wave (row-by-row, left-to-right!) & press travel
-    const elapsed = (now - revealStartTime);
-    for (const ks of keyStates) {
-      if (prefersReduced) {
-        ks.pop = 1;
-      } else if (keysRevealed) {
-        const delay = ks.row * 165 + ks.col * 46;
-        const raw = clamp((elapsed - delay) / 480, 0, 1);
-        ks.pop = raw <= 0 ? 0 : easeOutBack(raw);
-      } else {
-        const delay = (23 - ks.idx) * 14;
-        const raw = clamp((elapsed - delay) / 280, 0, 1);
-        ks.pop = Math.max(0, lerp(ks.pop, 0, raw * 0.35 + (raw >= 1 ? 1 : 0)));
-      }
-
-      const hoverBoost = hoveredIdx === ks.idx ? 0.22 : 0;
-      ks.press = lerp(ks.press, Math.max(ks.pressTarget, hoverBoost), Math.min(1, dt * 18));
-      ks.glow = lerp(ks.glow, hoveredIdx === ks.idx ? 0.72 : 0, Math.min(1, dt * 10));
-    }
-
-    // Painter-sort keys from back-top corner -> front-bottom corner!
-    const sorted = [...keyStates].sort((a, b) => {
+    // Painter-sort keys from back-top corner -> front-bottom corner (in-place, zero allocation!)
+    sortedKeys.sort((a, b) => {
       const pa = project((a.col - (COLS - 1) / 2) * PITCH, (a.row - (ROWS - 1) / 2) * PITCH, 0);
       const pb = project((b.col - (COLS - 1) / 2) * PITCH, (b.row - (ROWS - 1) / 2) * PITCH, 0);
       return pa.y - pb.y;
     });
 
-    for (const ks of sorted) {
+    for (const ks of sortedKeys) {
       const kx = (ks.col - (COLS - 1) / 2) * PITCH;
       const ky = (ks.row - (ROWS - 1) / 2) * PITCH;
 
-      if (ks.pop <= 0.02) {
-        ks.hitPoly = [];
-        continue;
-      }
+      const colorMix = clamp(ks.reveal, 0, 1);
+      const logoAlpha = clamp((ks.reveal - 0.18) / 0.62, 0, 1);
+      const popScale = 1;
+      const heightFactor = 0.72 + 0.28 * clamp(ks.reveal, -0.1, 1.12);
+      const isLit = hoveredIdx === ks.idx || (colorMix > 0.2 && lockedIdx === ks.idx);
+      const baseRgb = [
+        lerp(BLACK_KEY_RGB[0], ks.rgb[0], colorMix),
+        lerp(BLACK_KEY_RGB[1], ks.rgb[1], colorMix),
+        lerp(BLACK_KEY_RGB[2], ks.rgb[2], colorMix),
+      ];
+      const boostAmt = isLit ? lerp(20, 32, colorMix) : 0;
+      const rgbBoost = boostAmt > 0
+        ? [Math.min(255, baseRgb[0] + boostAmt), Math.min(255, baseRgb[1] + boostAmt), Math.min(255, baseRgb[2] + boostAmt)]
+        : baseRgb;
 
-      const popScale = clamp(ks.pop, 0, 1.08);
-      const isLit = hoveredIdx === ks.idx || lockedIdx === ks.idx;
-      const rgbBoost = isLit
-        ? [Math.min(255, ks.rgb[0] + 32), Math.min(255, ks.rgb[1] + 32), Math.min(255, ks.rgb[2] + 32)]
-        : ks.rgb;
-
-      // Key height: tall, chunky, bulging sculpted keycap!
-      const keyHeight = 40 * popScale;
+      // Key height: sleek blank black keycap on hero -> pops taller & bulging on scroll!
+      const keyHeight = 40 * heightFactor;
       const zTravel = ks.press * 17;
       const zBase = 6.5 - Math.min(zTravel * 0.4, 3);
       const zMid = zBase + Math.max(2, keyHeight * 0.84 - zTravel * 0.55);
@@ -779,13 +1217,17 @@ function initKeyboardEngine() {
 
       // Soft ambient occlusion contact shadow on the dark switch deck
       const sPts = KEY_BOT_RING.map((p) => project(kx + p.x * popScale * 1.05 + 3, ky + p.y * popScale * 1.05 + 4, 6.3));
-      fillPoly(sPts, `rgba(0,0,0,${(0.55 * clamp(ks.pop, 0, 1)).toFixed(2)})`);
+      fillPoly(sPts, `rgba(0,0,0,${(0.55 + 0.12 * (1 - colorMix)).toFixed(2)})`);
 
-      // Subtle underglow when hovering or pressing a key
+      // Subtle underglow when hovering or pressing a key (cool white on portrait keys, tech color once revealed!)
       if (ks.glow > 0.04) {
         const gc = project(kx, ky, 7);
         const gg = ctx.createRadialGradient(gc.x, gc.y, 8 * cam.scale, gc.x, gc.y, 48 * cam.scale);
-        gg.addColorStop(0, `rgba(${ks.rgb[0]},${ks.rgb[1]},${ks.rgb[2]},${(ks.glow * 0.72).toFixed(2)})`);
+        const gr = Math.round(lerp(200, ks.rgb[0], colorMix));
+        const ggr = Math.round(lerp(220, ks.rgb[1], colorMix));
+        const gb = Math.round(lerp(255, ks.rgb[2], colorMix));
+        const ga = ks.glow * lerp(0.45, 0.72, colorMix);
+        gg.addColorStop(0, `rgba(${gr},${ggr},${gb},${ga.toFixed(2)})`);
         gg.addColorStop(1, "rgba(0,0,0,0)");
         ctx.fillStyle = gg;
         ctx.beginPath();
@@ -799,7 +1241,7 @@ function initKeyboardEngine() {
       // Smooth curved glossy upper bevel shoulder (catches bright studio specular rim light!)
       const topPts = drawFrustumBand(project, KEY_MID_RING, KEY_TOP_RING, kx, ky, zMid, zTop, popScale, popScale, popScale, popScale, rgbBoost, 0.88, 0.54, 1.05, 1.24);
 
-      // Sculpted slightly domed top crown face (bright vibrant colors + crisp white icons!)
+      // Sculpted slightly domed top crown face (blank matte black -> vivid color on scroll!)
       const cTL = project(kx - 20 * popScale, ky - 20 * popScale, zTop);
       const cBR = project(kx + 20 * popScale, ky + 20 * popScale, zTop);
       const topGrad = ctx.createLinearGradient(cTL.x, cTL.y, cBR.x, cBR.y);
@@ -808,29 +1250,63 @@ function initKeyboardEngine() {
       topGrad.addColorStop(1, shadeColor(rgbBoost, 0.92, 0));
       fillPoly(topPts, topGrad);
 
-      // Save convex hit-test hull combining crown + upper skirt
-      ks.hitPoly = topPts;
+      // Save full rounded keycap hull for accurate hover/click hit-testing on BOTH Hero & Tech Stack
+      const portraitAlpha = 1 - colorMix;
+      const pPts = portraitAlpha > 0.02
+        ? KEY_PORTRAIT_RING.map((p) => project(kx + p.x * popScale, ky + p.y * popScale, zMid))
+        : null;
+      ks.hitPoly = pPts || topPts;
 
-      // Subtle glossy rim stroke on crown edge
+      // Cached portrait keycap tile (1 fast drawImage per key instead of clipping 960x640 + 2 gradients!)
+      if (heroPortraitReady && ks.portraitSlice && portraitAlpha > 0.02) {
+        const po = project(kx, ky, zMid);
+        const pux = project(kx + 29 * popScale, ky, zMid);
+        const pvy = project(kx, ky + 29 * popScale, zMid);
+        ctx.save();
+        ctx.transform((pux.x - po.x) / 29, (pux.y - po.y) / 29, (pvy.x - po.x) / 29, (pvy.y - po.y) / 29, po.x, po.y);
+        ctx.globalAlpha = clamp(cam.opacity * portraitAlpha * 0.96, 0, 1);
+        ctx.drawImage(ks.portraitSlice, -29, -29, 58, 58);
+        ctx.restore();
+      }
+
+      // Subtle glossy rim stroke on crown edge (brightens on hover/press!)
+      const rimAlpha = lerp(lerp(0.12, 0.44, ks.glow), isLit ? 0.36 : 0.16, colorMix);
       ctx.beginPath();
       ctx.moveTo(topPts[0].x, topPts[0].y);
       for (let i = 1; i < topPts.length; i++) ctx.lineTo(topPts[i].x, topPts[i].y);
       ctx.closePath();
-      ctx.strokeStyle = `rgba(255,255,255,${isLit ? 0.36 : 0.16})`;
+      ctx.strokeStyle = `rgba(255,255,255,${rimAlpha.toFixed(2)})`;
       ctx.lineWidth = 0.9;
       ctx.stroke();
 
-      // Perspective-mapped razor-sharp white brand logo centered on the 3D top cap!
-      if (ks.logoImg && popScale > 0.25) {
+      // Perspective-mapped razor-sharp white brand logo fades in as each key pops into color!
+      if (ks.logoImg && logoAlpha > 0.02) {
         const o = project(kx, ky, zTop + 0.4);
         const ux = project(kx + 20 * popScale, ky, zTop + 0.4);
         const vy = project(kx, ky + 20 * popScale, zTop + 0.4);
         ctx.save();
         ctx.transform((ux.x - o.x) / 20, (ux.y - o.y) / 20, (vy.x - o.x) / 20, (vy.y - o.y) / 20, o.x, o.y);
-        ctx.globalAlpha = clamp(cam.opacity * popScale, 0, 1);
+        ctx.globalAlpha = clamp(cam.opacity * logoAlpha, 0, 1);
         ctx.drawImage(ks.logoImg, -16, -16, 32, 32);
         ctx.restore();
       }
+    }
+
+    // Bongo Cat paws tap right ON TOP of the actual 3D keycaps!
+    if (catActive && catAnchor) {
+      const catSc = cam.scale * 0.92;
+      const lk = keyStates[CAT_LEFT_KEY];
+      const rk = keyStates[CAT_RIGHT_KEY];
+      const lkx = (lk.col - (COLS - 1) / 2) * PITCH;
+      const lky = (lk.row - (ROWS - 1) / 2) * PITCH;
+      const rkx = (rk.col - (COLS - 1) / 2) * PITCH;
+      const rky = (rk.row - (ROWS - 1) / 2) * PITCH;
+      const leftTarget = project(lkx, lky, 44 - lk.press * 11);
+      const rightTarget = project(rkx, rky, 44 - rk.press * 11);
+      const leftShoulder = { x: catAnchor.x - 54 * catSc, y: catAnchor.y + 10 * catSc };
+      const rightShoulder = { x: catAnchor.x + 54 * catSc, y: catAnchor.y + 18 * catSc };
+      drawBongoCatPaw(leftShoulder, leftTarget, catSc, catAlpha, catLeftPress > 0.35, catLeftPress, true);
+      drawBongoCatPaw(rightShoulder, rightTarget, catSc, catAlpha, catRightPress > 0.35, catRightPress, false);
     }
 
     // 4. Floating tilted 3D skill label along the top-left keyboard edge (just like the video!)
@@ -846,41 +1322,156 @@ function initKeyboardEngine() {
   requestAnimationFrame(frame);
 }
 
-/* Web Audio synthesized mechanical switch click */
-function playKeyClick() {
+/* Real recorded keyboard switch samples (extracted from your recording!) */
+const KEY_SOUND_URLS = [
+  "assets/key-1.mp3",
+  "assets/key-2.mp3",
+  "assets/key-3.mp3",
+  "assets/key-4.mp3",
+  "assets/key-5.mp3",
+];
+const keySoundBuffers = [];
+const keySoundEls = [];
+let lastSampleIdx = -1;
+let keyNoiseBuf = null;
+let keySamplesLoading = false;
+
+function ensureKeyAudio() {
+  if (!audioCtx) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    audioCtx = new AudioCtx();
+  }
+  if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+  return audioCtx;
+}
+
+function preloadKeySounds() {
+  if (keySamplesLoading) return;
+  keySamplesLoading = true;
+
+  // Always prepare lightweight <audio> elements (works even on file:// with zero CORS errors)
+  KEY_SOUND_URLS.forEach((url, i) => {
+    const a = new Audio(url);
+    a.preload = "auto";
+    a.volume = 0.85;
+    keySoundEls[i] = a;
+  });
+
+  // Unlock Web Audio eagerly on the very first tap/click/keypress anywhere on the page
+  const unlock = () => {
+    const c = ensureKeyAudio();
+    if (c && c.state === "running") {
+      window.removeEventListener("pointerdown", unlock, true);
+      window.removeEventListener("keydown", unlock, true);
+      window.removeEventListener("touchend", unlock, true);
+    }
+  };
+  window.addEventListener("pointerdown", unlock, true);
+  window.addEventListener("keydown", unlock, true);
+  window.addEventListener("touchend", unlock, true);
+
+  // Also fetch + decode into Web Audio buffers on http/https for 0ms polyphonic playback
+  if (location.protocol === "file:") return;
+  const ctx = (() => {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!audioCtx) audioCtx = new AudioCtx();
+    return audioCtx;
+  })();
+  if (!ctx) return;
+
+  KEY_SOUND_URLS.forEach(async (url) => {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return;
+      const arr = await res.arrayBuffer();
+      const buf = await ctx.decodeAudioData(arr);
+      keySoundBuffers.push(buf);
+    } catch {
+      // Fallback to <audio> elements or synth
+    }
+  });
+}
+
+function pickSampleIdx(len) {
+  if (len <= 1) return 0;
+  let pick = Math.floor(Math.random() * len);
+  if (pick === lastSampleIdx) pick = (pick + 1) % len;
+  lastSampleIdx = pick;
+  return pick;
+}
+
+function playSynthFallback(ctx, idx) {
+  if (!keyNoiseBuf) {
+    const len = Math.floor(ctx.sampleRate * 0.08);
+    keyNoiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = keyNoiseBuf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.35));
+  }
+  const now = ctx.currentTime;
+  const src = ctx.createBufferSource();
+  src.buffer = keyNoiseBuf;
+  const filter = ctx.createBiquadFilter();
+  filter.type = "bandpass";
+  filter.frequency.setValueAtTime(1600 - Math.floor(idx / 6) * 80, now);
+  filter.Q.setValueAtTime(1.5, now);
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(0.3, now);
+  g.gain.exponentialRampToValueAtTime(0.0001, now + 0.028);
+  src.connect(filter);
+  filter.connect(g);
+  g.connect(ctx.destination);
+  src.start(now);
+  src.stop(now + 0.036);
+}
+
+function fireSampleBuffer(ctx, idx) {
+  const buf = keySoundBuffers[pickSampleIdx(keySoundBuffers.length)];
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  const row = Math.floor(idx / 6);
+  // Subtle real-keyboard variance across rows without distorting your recorded sound
+  src.playbackRate.value = 1.03 - row * 0.02 + (Math.random() - 0.5) * 0.04;
+  const g = ctx.createGain();
+  g.gain.value = 0.88;
+  src.connect(g);
+  g.connect(ctx.destination);
+  src.start(0);
+}
+
+function playKeyClick(idx = 12, fromGesture = true) {
   if (!soundEnabled) return;
   try {
-    if (!audioCtx) {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return;
-      audioCtx = new AudioCtx();
+    const ctx = ensureKeyAudio();
+
+    // 1. Primary: real decoded Web Audio sample (0ms latency, overlapping presses)
+    if (ctx && keySoundBuffers.length > 0) {
+      if (ctx.state === "running") {
+        fireSampleBuffer(ctx, idx);
+        return;
+      }
+      // On an actual click/keypress while AudioContext is still waking up, wait so the 1st key never drops!
+      // (Never queue stale hover sounds before user activation or they'd all blast at once later.)
+      if (fromGesture) {
+        ctx.resume().then(() => {
+          if (soundEnabled && keySoundBuffers.length > 0) fireSampleBuffer(ctx, idx);
+        }).catch(() => {});
+      }
+      return;
     }
-    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
-    const now = audioCtx.currentTime;
 
-    const osc = audioCtx.createOscillator();
-    const gain = audioCtx.createGain();
-    osc.type = "triangle";
-    osc.frequency.setValueAtTime(245 + Math.random() * 40, now);
-    osc.frequency.exponentialRampToValueAtTime(66, now + 0.055);
-    gain.gain.setValueAtTime(0.11, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.062);
-    osc.connect(gain);
-    gain.connect(audioCtx.destination);
-    osc.start(now);
-    osc.stop(now + 0.068);
+    // 2. Fallback: HTMLAudioElement (works on file:// or while Web Audio buffers finish decoding)
+    if (keySoundEls.length > 0 && (fromGesture || !ctx || ctx.state === "running")) {
+      const base = keySoundEls[pickSampleIdx(keySoundEls.length)];
+      const clone = base.cloneNode();
+      clone.volume = 0.82;
+      clone.play().catch(() => {});
+      return;
+    }
 
-    const clickOsc = audioCtx.createOscillator();
-    const clickGain = audioCtx.createGain();
-    clickOsc.type = "sine";
-    clickOsc.frequency.setValueAtTime(1650 + Math.random() * 250, now);
-    clickOsc.frequency.exponentialRampToValueAtTime(650, now + 0.018);
-    clickGain.gain.setValueAtTime(0.026, now);
-    clickGain.gain.exponentialRampToValueAtTime(0.001, now + 0.02);
-    clickOsc.connect(clickGain);
-    clickGain.connect(audioCtx.destination);
-    clickOsc.start(now);
-    clickOsc.stop(now + 0.022);
+    // 3. Final safety fallback
+    if (ctx && (fromGesture || ctx.state === "running")) playSynthFallback(ctx, idx);
   } catch {
     // Ignore audio errors
   }
@@ -892,7 +1483,7 @@ function initSoundToggle() {
   btn.addEventListener("click", () => {
     soundEnabled = !soundEnabled;
     btn.setAttribute("aria-pressed", String(soundEnabled));
-    if (soundEnabled) playKeyClick();
+    if (soundEnabled) playKeyClick(12, true);
   });
 }
 
