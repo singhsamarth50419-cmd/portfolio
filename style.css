@@ -223,8 +223,14 @@ main, .footer { position: relative; z-index: 2; }
   position: relative;
   display: inline-block;
   color: transparent;
+  -webkit-text-fill-color: transparent;
   text-shadow: none;
   margin-left: 0.01em;
+}
+.hero__t-letter::selection {
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  text-shadow: none;
 }
 .hero__t-letter::before {
   content: "";
